@@ -7,10 +7,17 @@
 // and the 10Y-Treasury compat cache row the value scorer reads.
 //
 // Sources (all free): FRED (St. Louis Fed) for rates/credit/labor/economy,
-// multpl.com for Shiller CAPE + S&P 500 P/E history, and self-computed
-// aggregates from our own 503-stock universe (Buffett indicator, equity risk
-// premium, market breadth). Proprietary series with no free feed (ISM PMI,
-// Conference Board LEI & Consumer Confidence, AAII, CNN Fear/Greed, Fed dot
+// Robert Shiller's own monthly dataset (shillerdata.com, see _shared/shiller.ts)
+// for CAPE + S&P 500 trailing P/E history since 1871, and self-computed
+// aggregates from the S&P 500 members of our universe (Buffett indicator,
+// equity risk premium, market breadth).
+//
+// Resilience: a source that fails on a given day never blanks a tile. Each row
+// whose fresh value is null falls back to the last good stored reading, flagged
+// `stale` with its original `as_of` date, and per-source status is recorded in
+// regime.indicators.sources so failures are visible instead of silent.
+//
+// Proprietary series with no free feed (ISM PMI, Conference Board LEI & Consumer Confidence, AAII, CNN Fear/Greed, Fed dot
 // plot) are replaced by documented, statistically defensible substitutes and
 // labeled as such in their explanations.
 //
@@ -19,6 +26,7 @@
 // nudged by high-yield credit stress.
 import { createClient } from "https://esm.sh/@supabase/supabase-js@2";
 import { CORS_HEADERS, fetchWithCache, getSecret, json } from "../_shared/cache.ts";
+import { fetchShiller, shillerMetrics, type ShillerSeries } from "../_shared/shiller.ts";
 
 const FRED = "https://api.stlouisfed.org/fred/series/observations";
 const FRED_BUDGET = { provider: "fred", dailyLimit: 1000 };
@@ -42,6 +50,27 @@ function normCdf(x: number): number {
   const y = 1 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-(x * x) / 2);
   return x >= 0 ? 0.5 * (1 + y) : 0.5 * (1 - y);
 }
+// Long-run percentile for the ICE BofA spreads. Since April 2026 FRED (and
+// ALFRED vintages, verified 2026-12-16) serve only a rolling 3-year window of
+// these ICE-licensed series, so a percentile against our own fetch would be a
+// 3-year percentile mislabeled as a decade. Instead we place the current level
+// on a lognormal fitted to published long-run statistics:
+//   HY (BAMLH0A0HYM2, 1997–): median 4.53pp (eco3min), mean 5.14pp (Macrotrends)
+//     -> sigma = sqrt(2 ln(mean/median)) = 0.503. Validation: at 3.80pp this
+//     gives the 36th percentile; Macrotrends' empirical daily percentile since
+//     1996 at the same level (Dec 2026) is 36%.
+//   IG (BAMLC0A0CM, 1996–): mean ~1.31pp (Convex Trading ~130bp, Morningstar
+//     132bp). Same log-dispersion as HY (the two series' log ranges are
+//     comparable), so median = 1.31 / exp(sigma^2/2) = 1.155pp.
+// These are estimates and are labeled "long-run est." in the UI.
+const SPREAD_LR = {
+  hy: { median: 4.53, sigma: 0.503, label: "long-run median 4.53pp (1997–)" },
+  ig: { median: 1.155, sigma: 0.503, label: "long-run avg ≈1.31pp (1996–)" },
+};
+function lognormPctl(x: number, median: number, sigma: number): number {
+  return Math.round(normCdf(Math.log(x / median) / sigma) * 100);
+}
+
 function percentile(current: number, hist: number[]): number | null {
   const v = hist.filter(isNum);
   if (v.length < 12) return null;
@@ -54,7 +83,12 @@ const median = (xs: number[]) => {
   const m = Math.floor(v.length / 2);
   return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
 };
-const fmt = (x: number | null | undefined, d = 1) => (x == null || !Number.isFinite(x) ? "—" : x.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d }));
+const fmt = (x: number | null | undefined, d = 1) => {
+  if (x == null || !Number.isFinite(x)) return "—";
+  const v = Math.abs(x) < 0.5 * 10 ** -d ? 0 : x; // no "-0.0"
+  return v.toLocaleString("en-US", { minimumFractionDigits: d, maximumFractionDigits: d });
+};
+const sgn = (x: number, d = 2) => `${x >= 0 ? "+" : ""}${fmt(x, d)}`; // signed, e.g. +0.14 / -0.03
 
 // ---------- FRED series helpers (newest-first arrays) ----------
 function vals(obs: Obs[] | undefined): number[] {
@@ -115,53 +149,105 @@ Deno.serve(async (req) => {
       indpro: ["INDPRO", "&limit=24"],
     };
     const fetched: Record<string, number[]> = {};
+    const D: Record<string, string | null> = {};       // newest valid observation date per series
+    const fredFailed: string[] = [], fredStale: string[] = [];
     const names = Object.keys(series);
     for (let i = 0; i < names.length; i += 6) {
       await Promise.all(names.slice(i, i + 6).map(async (n) => {
         const [id, p] = series[n];
         const r = await fetchWithCache(supabase, MACRO, `fredm:${n}`, F(id, p), DAY, FRED_BUDGET).catch(() => null);
-        fetched[n] = vals((r?.data as Any)?.observations);
+        if (!r) fredFailed.push(n); else if (r.stale) fredStale.push(n);
+        const obs = ((r?.data as Any)?.observations ?? []) as Obs[];
+        fetched[n] = vals(obs);
+        D[n] = obs.find((o) => isNum(parseFloat(o.value)))?.date ?? null;
       }));
     }
     const S = fetched;
 
-    // ---------- multpl.com: Shiller CAPE + S&P 500 P/E (current + yearly history) ----------
-    async function multpl(path: string): Promise<number[]> {
-      try {
-        const res = await fetch(`https://www.multpl.com/${path}`, {
-          headers: { "User-Agent": "Mozilla/5.0 (compatible; NEWNFL/1.0)" },
-        });
-        if (!res.ok) return [];
-        const html = await res.text();
-        // Value cells are plain <td> with an &#x2002; (en-space) entity before
-        // the number: <td>\n&#x2002;\n41.54\n</td>
-        return [...html.matchAll(/&#x2002;\s*(-?[0-9][0-9.,]*)/g)]
-          .map((m) => parseFloat(m[1].replace(/,/g, ""))).filter(isNum);
-      } catch { return []; }
-    }
-    const [capeNow, capeHist, peNow, peHist] = await Promise.all([
-      multpl("shiller-pe/table/by-month"), multpl("shiller-pe/table/by-year"),
-      multpl("s-p-500-pe-ratio/table/by-month"), multpl("s-p-500-pe-ratio/table/by-year"),
-    ]);
+    // "as of" labels: daily/weekly series show the day, monthly the month, GDP the quarter.
+    const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    const asOf = (d: string | null | undefined, freq: "d" | "m" | "q"): string | null => {
+      if (!d) return null;
+      const [y, m, day] = d.split("-").map(Number);
+      if (freq === "q") return `Q${Math.floor((m - 1) / 3) + 1} ${y}`;
+      if (freq === "m") return `${MON[m - 1]} ${y}`;
+      return `${MON[m - 1]} ${day}, ${y}`;
+    };
+    const ym = (s: string | null) => (s ? asOf(`${s}-01`, "m") : null);
 
-    // ---------- self-computed universe aggregates ----------
-    const [{ data: wl }, { data: vsRows }] = await Promise.all([
-      supabase.from("watchlist").select("ticker,market_cap"),
-      supabase.from("value_scores").select("ticker,pe_ratio"),
+    // ---------- Shiller dataset: CAPE + S&P 500 trailing P/E (monthly since 1871) ----------
+    // The parsed series (~60 KB) is cached for a day; Shiller posts roughly
+    // monthly. If the live fetch fails, the last cached parse is used (flagged).
+    const SHILLER_KEY = "shiller:ie_data";
+    let shiller: ShillerSeries | null = null;
+    const shillerStatus: Any = { status: "ok" };
+    {
+      const { data: c } = await supabase.from("api_cache").select("data, fetched_at")
+        .eq("ticker", MACRO).eq("endpoint", SHILLER_KEY).maybeSingle();
+      const fresh = c && (Date.now() - new Date(c.fetched_at).getTime()) / 1000 < DAY;
+      if (fresh) {
+        shiller = c.data as ShillerSeries;
+        shillerStatus.status = "cached";
+      } else {
+        try {
+          shiller = await fetchShiller();
+          await supabase.from("api_cache").upsert({
+            ticker: MACRO, endpoint: SHILLER_KEY, data: shiller,
+            fetched_at: new Date().toISOString(), ttl_seconds: DAY,
+          }, { onConflict: "ticker,endpoint" });
+        } catch (e) {
+          shillerStatus.status = c ? "stale_cache" : "failed";
+          shillerStatus.error = String(e instanceof Error ? e.message : e);
+          shillerStatus.cached_at = c?.fetched_at ?? null;
+          if (c) shiller = c.data as ShillerSeries;
+        }
+      }
+    }
+    const sm = shiller ? shillerMetrics(shiller) : null;
+    const capeHist = sm?.cape_hist ?? [], peHist = sm?.pe_hist ?? [];
+    shillerStatus.cape_month = sm?.cape_month ?? null;
+    shillerStatus.earnings_month = sm?.pe_earnings_month ?? null;
+
+    // ---------- self-computed S&P 500 aggregates ----------
+    // PostgREST caps a select at 1000 rows; the universe is ~1,430 tickers, so
+    // every read pages explicitly. Only S&P 500 members count: the small-cap
+    // and Nasdaq-100 extensions would otherwise distort an index-level figure.
+    async function selectAll(table: string, cols: string, filter?: (q: Any) => Any): Promise<Any[]> {
+      const out: Any[] = [];
+      for (let from = 0; ; from += 1000) {
+        let q = supabase.from(table).select(cols).order("ticker").range(from, from + 999);
+        if (filter) q = filter(q);
+        const { data, error } = await q;
+        if (error) throw new Error(`${table}: ${error.message}`);
+        out.push(...(data ?? []));
+        if (!data || data.length < 1000) return out;
+      }
+    }
+    const [spRows, wl, vsRows] = await Promise.all([
+      selectAll("index_membership", "ticker", (q: Any) => q.eq("index_name", "sp500")),
+      selectAll("watchlist", "ticker,market_cap"),
+      selectAll("value_scores", "ticker,pe_ratio"),
     ]);
-    const peMap = new Map((vsRows ?? []).map((r: Any) => [r.ticker, Number(r.pe_ratio)]));
-    let mcapTotal = 0, mcapWithPe = 0, earnings = 0;
-    for (const w of (wl ?? []) as Any[]) {
+    const sp500 = new Set(spRows.map((r: Any) => r.ticker));
+    const peMap = new Map(vsRows.map((r: Any) => [r.ticker, Number(r.pe_ratio)]));
+    let mcapTotal = 0, mcapWithPe = 0, earnings = 0, spCount = 0;
+    for (const w of wl) {
+      if (!sp500.has(w.ticker)) continue;
       const mc = Number(w.market_cap);
       if (!isNum(mc) || mc <= 0) continue;
-      mcapTotal += mc;
+      mcapTotal += mc; spCount++;
       const pe = peMap.get(w.ticker);
       if (isNum(pe) && pe > 0) { mcapWithPe += mc; earnings += mc / pe; }
     }
     const aggPe = earnings > 0 ? mcapWithPe / earnings : NaN;        // cap-weighted trailing P/E
     const aggEy = isNum(aggPe) && aggPe > 0 ? 100 / aggPe : NaN;     // earnings yield, %
     const gdpNomB = at(S.gdp_nom, 0);                                 // $ billions
-    const buffett = isNum(gdpNomB) && gdpNomB > 0 ? (mcapTotal / (gdpNomB * 1e9)) * 100 : NaN; // %
+    const buffett = isNum(gdpNomB) && gdpNomB > 0 ? (mcapTotal / (gdpNomB * 1e9)) * 100 : NaN; // % (S&P 500 only)
+    // The classic Buffett indicator uses total US market cap (Wilshire 5000);
+    // the S&P 500 is ~80% of it, so the all-market figure ≈ S&P-only / 0.8.
+    // Scoring uses the all-market estimate so the classic thresholds apply.
+    const SPX_SHARE = 0.8;
+    const buffettAll = isNum(buffett) ? buffett / SPX_SHARE : NaN;
 
     // ---------- breadth (accumulating from daily snapshots) ----------
     const b200 = (await supabase.rpc("market_breadth", { n: 200 })).data as Any;
@@ -175,7 +261,7 @@ Deno.serve(async (req) => {
     const vix = at(S.vix_d, 0), ig = at(S.ig_d, 0), hy = at(S.hy_d, 0);
     const ff = at(S.fedfunds, 0);
     const erp = isNum(aggEy) && isNum(dgs10) ? aggEy - dgs10 : NaN;            // %
-    const cape = capeNow[0], pe = peNow[0];
+    const cape = sm?.cape ?? NaN, pe = sm?.pe ?? NaN;
     const unrate = at(S.unrate, 0);
     const sahm3m = avgFirst(S.unrate, 3);
     let sahmLow = Infinity;
@@ -202,8 +288,12 @@ Deno.serve(async (req) => {
 
     // percentiles vs each series' own history
     const vixPctl = isNum(vix) ? percentile(vix, S.vix_m) : null;
-    const igPctl = isNum(ig) ? percentile(ig, S.ig_m) : null;
-    const hyPctl = isNum(hy) ? percentile(hy, S.hy_m) : null;
+    // Spreads: long-run estimated percentile (see SPREAD_LR); the 3-year window
+    // FRED still serves is reported alongside in the explanation.
+    const igPctl = isNum(ig) ? lognormPctl(ig, SPREAD_LR.ig.median, SPREAD_LR.ig.sigma) : null;
+    const hyPctl = isNum(hy) ? lognormPctl(hy, SPREAD_LR.hy.median, SPREAD_LR.hy.sigma) : null;
+    const ig3y = isNum(ig) ? percentile(ig, S.ig_m) : null;
+    const hy3y = isNum(hy) ? percentile(hy, S.hy_m) : null;
     const capePctl = isNum(cape) ? percentile(cape, capeHist) : null;
     const pePctl = isNum(pe) ? percentile(pe, peHist) : null;
     const claimsPctl = isNum(claims4w) ? percentile(claims4w, S.icsa) : null;
@@ -212,7 +302,7 @@ Deno.serve(async (req) => {
     // ---------- scores ----------
     const sCape = capePctl != null ? 100 - capePctl : (isNum(cape) ? linMap(cape, 10, 40, 90, 10) : null);
     const sPe = pePctl != null ? 100 - pePctl : (isNum(pe) ? linMap(pe, 10, 30, 90, 10) : null);
-    const sBuffett = isNum(buffett) ? linMap(buffett, 70, 160, 80, 10) : null;
+    const sBuffett = isNum(buffettAll) ? linMap(buffettAll, 70, 160, 80, 10) : null;
     const sErp = isNum(erp) ? linMap(erp, -1, 4, 15, 85) : null;
     const sVix = vixPctl != null ? 100 - vixPctl : null;
     const sIg = igPctl != null ? 100 - igPctl : null;
@@ -300,43 +390,49 @@ Deno.serve(async (req) => {
 
     // ---------- assemble indicator rows ----------
     const hist = (xs: number[], n = 24) => xs.slice(0, n).reverse(); // oldest-first sparkline
-    const breadthNote = (n: number) =>
-      `Computed from our own daily price snapshots across the S&P 500 universe; no free historical feed exists, so this fills in as history accumulates (${daysHave}/${n} trading days so far).`;
+    const breadthNote = (n: number) => {
+      const b = n === 200 ? b200 : b100;
+      const have = Number(b?.tickers ?? 0);
+      return daysHave >= n
+        ? `Computed from our own daily closing-price snapshots of the S&P 500 members (${have} with ${n}+ days of history).`
+        : `Computed from our own daily closing-price snapshots of the S&P 500 members; no free historical feed is reachable, so this fills in as history accumulates (${daysHave}/${n} trading days so far).`;
+    };
 
     type Row = {
       id: string; category: string; label: string; value: number | null; display: string;
       norm: string | null; percentile: number | null; score: number | null; signal: string;
       explanation: string; history: number[] | null; sort_order: number;
+      as_of?: string | null; stale?: boolean;
     };
     const rows: Row[] = [
       // ---- Market Valuation ----
       {
-        id: "cape", category: "valuation", label: "Shiller CAPE", value: cape ?? null,
-        display: fmt(cape, 1), norm: capeHist.length ? `median ${fmt(median(capeHist), 1)} since 1871` : "~17 long-run",
+        id: "cape", category: "valuation", label: "Shiller CAPE", value: isNum(cape) ? cape : null,
+        display: fmt(cape, 1), norm: capeHist.length ? `median ${fmt(median(capeHist), 1)} since 1881` : "~16 long-run",
         percentile: capePctl, score: sCape, signal: sigOf(sCape),
-        explanation: `Price vs 10-year average inflation-adjusted earnings (source: multpl.com). At ${fmt(cape, 1)}${capePctl != null ? `, the ${capePctl}th percentile of history` : ""} — levels this elevated have historically preceded below-average long-run returns, though CAPE has near-zero power as a short-term timing tool.`,
-        history: capeNow.slice(0, 24).reverse(), sort_order: 1,
+        explanation: `Price vs 10-year average inflation-adjusted earnings (source: Robert Shiller's monthly dataset, shillerdata.com). At ${fmt(cape, 1)}${capePctl != null ? `, the ${capePctl}th percentile of ${capeHist.length.toLocaleString("en-US")} monthly readings since 1881` : ""} — levels this elevated have historically preceded below-average long-run returns, though CAPE has near-zero power as a short-term timing tool.`,
+        history: sm?.cape_spark ?? null, sort_order: 1, as_of: ym(sm?.cape_month ?? null),
       },
       {
-        id: "spx_pe", category: "valuation", label: "S&P 500 P/E (trailing)", value: pe ?? null,
+        id: "spx_pe", category: "valuation", label: "S&P 500 P/E (trailing)", value: isNum(pe) ? pe : null,
         display: `${fmt(pe, 1)}×`, norm: peHist.length ? `median ${fmt(median(peHist), 1)} since 1871` : "~16 long-run",
         percentile: pePctl, score: sPe, signal: sigOf(sPe),
-        explanation: `Trailing twelve-month P/E of the index (forward P/E needs licensed analyst estimates, so the trailing multiple stands in). Our own cap-weighted universe P/E computes to ${fmt(aggPe, 1)}× as a cross-check. Higher multiples mean more of the future is already paid for.`,
-        history: peNow.slice(0, 24).reverse(), sort_order: 2,
+        explanation: `Index price over trailing-twelve-month reported earnings (source: Shiller dataset; ${ym(sm?.pe_price_month ?? null) ?? "—"} price over earnings through ${ym(sm?.pe_earnings_month ?? null) ?? "—"} — S&P reports earnings with about a one-quarter lag). Forward P/E needs licensed analyst estimates, so the trailing multiple stands in. Our own cap-weighted S&P 500 P/E (profitable members, current prices) computes to ${fmt(aggPe, 1)}× as a cross-check. Higher multiples mean more of the future is already paid for.`,
+        history: sm?.pe_spark ?? null, sort_order: 2, as_of: ym(sm?.pe_price_month ?? null),
       },
       {
         id: "buffett", category: "valuation", label: "Buffett Indicator", value: isNum(buffett) ? buffett : null,
-        display: `${fmt(buffett, 0)}%`, norm: "~80–100% historically 'fair'", percentile: null,
+        display: `${fmt(buffett, 0)}%`, norm: `≈${fmt(buffettAll, 0)}% all-market est. · ~80–100% 'fair'`, percentile: null,
         score: sBuffett, signal: sigOf(sBuffett),
-        explanation: `S&P 500 total market cap (self-computed from our universe: $${fmt(mcapTotal / 1e12, 1)}T) over nominal GDP ($${fmt(gdpNomB / 1000, 1)}T). The classic version uses the broader Wilshire 5000 (S&P 500 ≈ 80% of it), so add roughly a quarter for the all-market figure. Far above ~100% signals equities are large relative to the economy that feeds their earnings.`,
-        history: null, sort_order: 3,
+        explanation: `S&P 500 market cap (self-computed from ${spCount} members: $${fmt(mcapTotal / 1e12, 1)}T) over nominal GDP ($${fmt(gdpNomB / 1000, 1)}T, ${asOf(D.gdp_nom, "q") ?? "—"} annualized). The classic version uses the whole market (Wilshire 5000), of which the S&P 500 is ≈80%, so the all-market equivalent is ≈${fmt(buffettAll, 0)}% — that figure is what's scored against the classic ~80–100% 'fair' zone. Far above ~100% signals equities are large relative to the economy that feeds their earnings.`,
+        history: null, sort_order: 3, as_of: asOf(D.gdp_nom, "q"),
       },
       {
         id: "erp", category: "valuation", label: "Equity Risk Premium", value: isNum(erp) ? erp : null,
         display: `${fmt(erp, 1)}%`, norm: "~3% long-run average", percentile: null,
         score: sErp, signal: sigOf(sErp),
-        explanation: `Universe earnings yield (${fmt(aggEy, 1)}%) minus the 10-year Treasury (${fmt(dgs10, 2)}%): the extra compensation for owning stocks over bonds. Near zero or negative, investors are paid almost nothing for equity risk — historically associated with weak subsequent relative returns.`,
-        history: null, sort_order: 4,
+        explanation: `S&P 500 earnings yield (${fmt(aggEy, 1)}%, cap-weighted over profitable members) minus the 10-year Treasury (${fmt(dgs10, 2)}%): the extra compensation for owning stocks over bonds. Near zero or negative, investors are paid almost nothing for equity risk — historically associated with weak subsequent relative returns.`,
+        history: null, sort_order: 4, as_of: asOf(D.dgs10, "d"),
       },
       // ---- Sentiment & Positioning ----
       {
@@ -384,17 +480,17 @@ Deno.serve(async (req) => {
       },
       {
         id: "ig_oas", category: "credit", label: "IG Corporate Spread", value: isNum(ig) ? ig : null,
-        display: `${fmt(ig, 2)}pp`, norm: `10y median ${fmt(median(S.ig_m), 2)}pp`, percentile: igPctl,
+        display: `${fmt(ig, 2)}pp`, norm: SPREAD_LR.ig.label, percentile: igPctl,
         score: sIg, signal: sigOf(sIg),
-        explanation: `Investment-grade option-adjusted spread (ICE BofA) — the extra yield demanded to lend to strong corporates${igPctl != null ? `, now the ${igPctl}th percentile of the decade` : ""}. Tight spreads mean abundant credit (and little margin for error); rapid widening is one of the most reliable early stress signals.`,
-        history: hist(S.ig_m), sort_order: 22,
+        explanation: `Investment-grade option-adjusted spread (ICE BofA) — the extra yield demanded to lend to strong corporates${igPctl != null ? `, ≈${igPctl}th percentile of the long run (estimated; ${ig3y != null ? `${ig3y}th of the 3 years FRED still publishes` : "FRED now publishes only 3 years"})` : ""}. Tight spreads mean abundant credit (and little margin for error); rapid widening is one of the most reliable early stress signals.`,
+        history: hist(S.ig_m), sort_order: 22, as_of: asOf(D.ig_d, "d"),
       },
       {
         id: "hy_oas", category: "credit", label: "HY Corporate Spread", value: isNum(hy) ? hy : null,
-        display: `${fmt(hy, 2)}pp`, norm: `10y median ${fmt(median(S.hy_m), 2)}pp`, percentile: hyPctl,
+        display: `${fmt(hy, 2)}pp`, norm: SPREAD_LR.hy.label, percentile: hyPctl,
         score: sHy, signal: sigOf(sHy),
-        explanation: `High-yield option-adjusted spread — the market's live read on default risk${hyPctl != null ? ` (${hyPctl}th percentile)` : ""}. Below ~3pp credit is priced for perfection; above ~6pp stress is real and feeds the recession-probability model directly.`,
-        history: hist(S.hy_m), sort_order: 23,
+        explanation: `High-yield option-adjusted spread — the market's live read on default risk${hyPctl != null ? ` (≈${hyPctl}th percentile of the long run, estimated${hy3y != null ? `; ${hy3y}th of the 3 years FRED still publishes` : ""})` : ""}. Below ~3pp credit is priced for perfection; above ~6pp stress is real and feeds the recession-probability model directly.`,
+        history: hist(S.hy_m), sort_order: 23, as_of: asOf(D.hy_d, "d"),
       },
       {
         id: "fed_bs", category: "credit", label: "Fed Balance Sheet", value: isNum(bsNow) ? bsNow / 1e6 : null,
@@ -413,9 +509,9 @@ Deno.serve(async (req) => {
       // ---- Labor & Economy ----
       {
         id: "unemployment", category: "labor", label: "Unemployment Rate", value: isNum(unrate) ? unrate : null,
-        display: `${fmt(unrate, 1)}%`, norm: `Sahm gap ${isNum(sahmGap) ? `+${fmt(sahmGap, 2)}pp` : "—"} (trigger 0.50)`, percentile: percentile(unrate, S.unrate),
+        display: `${fmt(unrate, 1)}%`, norm: `Sahm gap ${isNum(sahmGap) ? `${sgn(sahmGap)}pp` : "—"} (trigger 0.50)`, percentile: percentile(unrate, S.unrate),
         score: sUnrate, signal: sigOf(sUnrate),
-        explanation: `Low unemployment supports spending, but the *change* is the signal: the Sahm rule (3-month average rising ≥0.50pp above its 12-month low) has flagged every recession since 1970 with no false positives. ${isNum(sahmGap) && sahmGap >= 0.5 ? "TRIGGERED — historically this has meant recession is already underway." : `Currently +${fmt(sahmGap, 2)}pp — ${isNum(sahmGap) && sahmGap >= 0.2 ? "drifting toward" : "well below"} the trigger.`}`,
+        explanation: `Low unemployment supports spending, but the *change* is the signal: the Sahm rule (3-month average rising ≥0.50pp above its 12-month low) has flagged every recession since 1970 with no false positives. ${isNum(sahmGap) && sahmGap >= 0.5 ? "TRIGGERED — historically this has meant recession is already underway." : `Currently ${isNum(sahmGap) ? sgn(sahmGap) : "—"}pp — ${isNum(sahmGap) && sahmGap >= 0.2 ? "drifting toward" : "well below"} the trigger.`}`,
         history: hist(S.unrate), sort_order: 30,
       },
       {
@@ -483,13 +579,50 @@ Deno.serve(async (req) => {
       },
     ];
 
+    // ---------- data vintage ("as of") for every row ----------
+    const AS_OF: Record<string, string | null> = {
+      sentiment: asOf(D.vix_d, "d"), vix: asOf(D.vix_d, "d"),
+      fed_funds: asOf(D.fedfunds, "m"), curve_10y2y: asOf(D.dgs10, "d"),
+      fed_bs: asOf(D.walcl, "d"), policy_path: asOf(D.dgs2, "d"),
+      unemployment: asOf(D.unrate, "m"), payrolls: asOf(D.payems, "m"),
+      claims: D.icsa ? `wk of ${asOf(D.icsa, "d")}` : null, jolts: asOf(D.jtsjol, "m"),
+      gdp: asOf(D.gdpc1, "q"), core_pce: asOf(D.pce, "m"), cpi: asOf(D.cpi, "m"),
+      phil_fed: asOf(D.philly, "m"), consumer: asOf(D.umich, "m"),
+      leading: asOf(D.permit, "m"),
+      breadth100: asOf(b100?.last_snapshot ?? null, "d"), breadth200: asOf(b200?.last_snapshot ?? null, "d"),
+    };
+    for (const r of rows) {
+      if (r.as_of === undefined) r.as_of = AS_OF[r.id] ?? null;
+      r.stale = false;
+    }
+
+    // ---------- last-good fallback: a failed source never blanks a tile ----------
+    const today = new Date().toISOString().slice(0, 10);
+    const { data: prevRows } = await supabase.from("macro_indicators").select("*");
+    const prev = new Map((prevRows ?? []).map((r: Any) => [r.id, r]));
+    const STALE_RX = /^⚠ Source unavailable[^—]*— showing the last good reading[^.]*\. /;
+    const staleIds: string[] = [];
+    const finalRows = rows.map((r) => {
+      const p = prev.get(r.id);
+      if (r.value != null || !p || p.value == null) return r;
+      staleIds.push(r.id);
+      const since = p.as_of ?? String(p.updated_at ?? "").slice(0, 10);
+      return {
+        ...r,
+        value: p.value, display: p.display, norm: p.norm, percentile: p.percentile, score: p.score == null ? null : Number(p.score),
+        signal: p.signal, history: p.history, as_of: p.as_of, stale: true,
+        explanation: `⚠ Source unavailable on ${today} — showing the last good reading (${since}). ` +
+          String(p.explanation ?? "").replace(STALE_RX, ""),
+      };
+    });
+
     const up = await supabase.from("macro_indicators").upsert(
-      rows.map((r) => ({ ...r, updated_at: new Date().toISOString() })), { onConflict: "id" });
+      finalRows.map((r) => ({ ...r, updated_at: new Date().toISOString() })), { onConflict: "id" });
     if (up.error) return json({ error: `macro upsert: ${up.error.message}` }, 500);
 
     // ---------- regime row (banner) + category scores ----------
     const catScore = (cat: string) => {
-      const xs = rows.filter((r) => r.category === cat && r.score != null).map((r) => r.score!) as number[];
+      const xs = finalRows.filter((r) => r.category === cat && r.score != null).map((r) => Number(r.score)) as number[];
       return xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null;
     };
     const cats = {
@@ -498,6 +631,25 @@ Deno.serve(async (req) => {
     };
     const present = Object.values(cats).filter((x): x is number => x != null);
     const composite = present.length ? present.reduce((a, b) => a + b, 0) / present.length : null;
+
+    // Wells inputs: if a required input is missing today, keep yesterday's
+    // regime probabilities (flagged stale) rather than dropping the model.
+    const { data: prevReg } = await supabase.from("regime").select("indicators").eq("id", 1).maybeSingle();
+    const prevInd = (prevReg?.indicators ?? {}) as Any;
+    const wellsStale = !wfOrdered && !!prevInd.wells_ordered;
+    const inputsAsOf = {
+      term_10y3m: D.t10y3m_m ? `${asOf(D.t10y3m_m, "m")} avg` : null,
+      cpi_yoy: asOf(D.cpi, "m"),
+      indpro_yoy: asOf(D.indpro, "m"),
+      sahm_gap: asOf(D.unrate, "m"),
+      hy_oas: asOf(D.hy_d, "d"),
+    };
+    const sources = {
+      fred: { series: names.length, failed: fredFailed, stale_cache: fredStale },
+      shiller: shillerStatus,
+      stale_indicators: staleIds,
+      checked_at: new Date().toISOString(),
+    };
 
     const { error: regErr } = await supabase.from("regime").upsert({
       id: 1,
@@ -512,8 +664,11 @@ Deno.serve(async (req) => {
           hy_oas: isNum(hy) ? hy : null,
         },
         // Wells Fargo-style ordered-probit regime probabilities (reconstruction).
-        wells_ordered: wfOrdered,
-        wells_inputs: wfOrdered
+        wells_ordered: wfOrdered ?? (wellsStale ? prevInd.wells_ordered : null),
+        wells_stale: wellsStale,
+        inputs_as_of: wfOrdered ? inputsAsOf : (wellsStale ? prevInd.inputs_as_of ?? null : inputsAsOf),
+        sources,
+        wells_inputs: !wfOrdered && wellsStale ? prevInd.wells_inputs : wfOrdered
           ? {
             term_10y3m: Math.round((isNum(t10y3m) ? t10y3m : 0) * 100) / 100,
             cpi_yoy: isNum(cpiYoY) ? Math.round(cpiYoY * 10) / 10 : null,
@@ -542,6 +697,11 @@ Deno.serve(async (req) => {
       recession_probability: Math.round(recession * 100) / 100,
       wells_ordered: wfOrdered,
       categories: cats,
+      sources,
+      cape: isNum(cape) ? Math.round(cape * 100) / 100 : null,
+      spx_pe: isNum(pe) ? Math.round(pe * 100) / 100 : null,
+      buffett_spx: isNum(buffett) ? Math.round(buffett) : null,
+      sp500_members: spCount,
     });
   } catch (e) {
     return json({ error: String(e instanceof Error ? e.message : e) }, 500);

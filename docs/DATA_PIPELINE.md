@@ -24,8 +24,9 @@ Everything is driven by **three pg_cron jobs** plus derived SQL passes.
 |---|---|---|---|
 | `newnfl-refresh-stocks` | every minute | Refreshes the **10 stalest** tickers' fundamentals + scores | ~2–5 s per stock |
 | `newnfl-cross-sectional` | every minute | Recomputes all **relative-value** metrics across the universe | < 1 s for all 503 |
-| `newnfl-refresh-macro` | daily, 09:35 UTC | Builds the **22+ indicator macro dashboard** (~23 FRED series + multpl.com CAPE/PE + self-computed universe aggregates), the regime row (cycle phase, Estrella–Mishkin/Sahm/credit recession probability), and the 10Y Treasury cache | ~10–20 s |
-| `newnfl-price-snapshot` | weekdays, 21:15 UTC | Snapshots each stock's close into `price_history` so %-above-200/100-DMA breadth accumulates (no free backfill source exists) | < 1 s |
+| `newnfl-refresh-macro` | daily, 09:35 UTC | Builds the **22+ indicator macro dashboard** (24 FRED series + Shiller's `ie_data.xls` for CAPE / trailing P/E + self-computed S&P 500 aggregates), the regime row (cycle phase, Estrella–Mishkin/Sahm/credit recession probability), and the 10Y Treasury cache | ~10–20 s |
+| `newnfl-price-snapshot` | weekdays, 21:15 UTC | Snapshots each stock's close into `price_history` so %-above-200/100-DMA breadth accumulates (no free backfill source exists). Only prices refreshed in the last 4 days (`value_scores.price_at`) are snapshotted | < 1 s |
+| `newnfl-backfill-sectors` | daily, 10:20 UTC | Fills missing GICS sectors (was every minute; there is rarely work) | < 5 s |
 
 `recompute_universe_stats()` (quadrant median boundaries) runs **after every stock
 refresh**, so the BUY/WATCH/AVOID/SELL lines re-center continuously.
@@ -74,13 +75,22 @@ composite that depends on them.
 six indicator values/scores) and the cached 10Y Treasury used for the
 earnings-yield-vs-bond spread.
 
-- **Source:** **FRED** (St. Louis Fed) — 7 series: real GDP, unemployment, CPI,
-  fed funds, 10Y & 2Y Treasury, nonfarm payrolls. Free and effectively unlimited.
-- **Trigger / cadence:** `newnfl-refresh-regime` runs **once daily at 09:35 UTC**.
-  Macro data moves slowly (monthly/quarterly prints), so daily is plenty. Each
-  series is cached 24 h.
-- **Speed:** ~3–5 s. The result is one `regime` row + one `av:treasury_10y` cache
-  row (tagged with the `_macro` sentinel ticker so it stays single-row).
+- **Function:** `refresh-macro` (the older `refresh-regime` is retired; its
+  source was removed in Dec 2026 — delete the deployed copy in the Supabase
+  dashboard if it is still listed).
+- **Sources:**
+  - **FRED** (St. Louis Fed): 24 series (rates, credit spreads, labor, GDP,
+    inflation, surveys). Free and effectively unlimited. Each cached 24 h
+    (`fredm:*` rows in `api_cache`).
+  - **Robert Shiller's `ie_data.xls`** (shillerdata.com) for Shiller CAPE and the
+    S&P 500 trailing P/E, monthly since 1871. The download link changes with each
+    upload, so it is discovered from the homepage every run
+    (`_shared/shiller.ts`). The parsed series is cached 24 h (`shiller:ie_data`).
+  - **Self-computed from S&P 500 members only** (`index_membership`):
+    Buffett indicator, equity risk premium, % above 100/200-day MA.
+- **Trigger / cadence:** `newnfl-refresh-macro` runs **once daily at 09:35 UTC**.
+- **Speed:** ~10–20 s. Writes `macro_indicators` (one row per tile), the `regime`
+  row, and the `av:treasury_10y` compat cache row.
 
 ## 4. Universe membership
 
@@ -109,7 +119,7 @@ earnings-yield-vs-bond spread.
 | Fundamentals & raw scores | `refresh-stock` (cron) | continuous, 10/min | ≤ ~50 min |
 | Sector P/E, FCF/EV percentiles, EY-vs-bond | `recompute_cross_sectional` | every minute | < 1 s |
 | Quadrant median boundaries | `recompute_universe_stats` | after each refresh | instant |
-| Macro regime + Treasury | `refresh-regime` (cron) | daily 09:35 UTC | ~5 s |
+| Macro dashboard, regime + Treasury | `refresh-macro` (cron) | daily 09:35 UTC | ~10–20 s |
 | Index membership | `refresh-universe` | on demand | ~3 s |
 | What the user sees | Supabase REST | every page load | real-time |
 
@@ -138,10 +148,60 @@ select public.recompute_cross_sectional();
 
 -- Refresh macro/regime now:
 select net.http_post(
-  url := 'https://<project>.supabase.co/functions/v1/refresh-regime',
+  url := 'https://<project>.supabase.co/functions/v1/refresh-macro',
   headers := jsonb_build_object('Authorization','Bearer <anon-key>','Content-Type','application/json'),
   body := '{}'::jsonb);
 ```
 
 > Keep manual batches modest (≤ ~40 at a time) so per-stock fetches stay under
 > Finnhub's 60 req/min ceiling.
+
+---
+
+## Dec-2026 repair (migration `20261217_0013_macro_repair.sql`)
+
+What broke, and what changed. Verified 2026-12-16/17.
+
+1. **CAPE and S&P 500 P/E were blank.** multpl.com refuses connections from
+   AWS/Supabase address space (pg_net: TLS handshake timeout on every path).
+   Replaced with Shiller's own dataset (`_shared/shiller.ts`). Parsed with
+   SheetJS `npm:xlsx@0.18.5`, which has two published CVEs triggered only by a
+   malicious workbook; the parser only accepts the file linked from Shiller's
+   site on `img1.wsimg.com`.
+2. **A failed source no longer blanks a tile.** When a fresh value is null, the
+   last good row is kept with `macro_indicators.stale = true`, and a ⚠ note is
+   added to the explanation. Per-source status is in
+   `regime.indicators.sources`.
+3. **"As of" dates.**
+   - Each indicator row has `as_of`, and the recession models'
+     inputs have `regime.indicators.inputs_as_of`. The UI shows both.
+   - The models recompute daily, but their inputs are monthly and lag 1–2 months.
+4. **The aggregates read the whole universe.**
+   - Before: PostgREST returned at most 1000 rows, so Buffett and ERP read only
+     part of the universe.
+   - Now: reads are paged (`selectAll`), and only S&P 500 members are counted.
+   - Buffett is shown as an S&P 500 figure and scored on the all-market
+     equivalent (÷0.8).
+5. **Credit-spread percentiles are long-run.**
+   - FRED now serves only 3 years of the ICE BofA series, so the old
+     percentile was a 3-year percentile.
+   - HY and IG are now placed on a lognormal fitted to published long-run
+     statistics:
+     - HY: median 4.53pp, mean 5.14pp. At 3.80pp this gives the 36th
+       percentile, matching Macrotrends' 36%.
+     - IG: mean ≈1.31pp. This one is an estimate.
+   - See `SPREAD_LR` in `refresh-macro/index.ts`.
+6. **Breadth counts only S&P 500 members.**
+   - About 13,300 `price_history` rows were deleted. They came from about 100
+     small caps that could not be scored and whose frozen quotes had been
+     re-snapshotted daily.
+   - `value_scores.price_at` now tracks how fresh a quote is. refresh-stock
+     updates the price even when a ticker can't be scored.
+   - `snapshot_prices()` skips prices older than 4 days.
+   - The 200-day tile fills once 200 trading days exist, around late Feb to
+     Mar 2027.
+7. **Housekeeping.**
+   - backfill-sectors now runs daily instead of every minute.
+   - The orphaned `fred:*` cache rows were removed.
+   - The `refresh-regime` source was removed.
+

@@ -37,6 +37,8 @@ function RecessionModels({ regime }) {
   const probs = ind.wells_ordered;
   const inputs = ind.wells_inputs;
   const model = ind.recession_model;
+  const asof = ind.inputs_as_of || {};
+  const ran = regime?.computed_at ? new Date(regime.computed_at).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : null;
   const rec = regime?.recession_probability != null ? Number(regime.recession_probability) : null;
   if (rec == null && !probs) return null;
   const recPct = rec == null ? 0 : Math.round(rec * 100);
@@ -47,6 +49,12 @@ function RecessionModels({ regime }) {
       <h3 className="text-xs uppercase tracking-wider font-semibold text-white/60">
         📉 Recession &amp; Regime Models
       </h3>
+      {ran && (
+        <p className="text-[10px] text-white/35 mt-1">
+          Recomputed daily · last run {ran}. Inputs are the latest official releases, which lag by
+          1–2 months — dates shown beside each input.
+        </p>
+      )}
 
       {/* Model 1 — single-probability yield-curve probit */}
       {rec != null && (
@@ -68,9 +76,9 @@ function RecessionModels({ regime }) {
           </div>
           {model && (
             <div className="mt-2 text-[10px] text-white/40 font-mono flex flex-wrap gap-x-3 gap-y-0.5">
-              {model.probit_10y3m != null && <span>10Y−3M probit {Math.round(model.probit_10y3m * 100)}%</span>}
-              {model.sahm_gap != null && <span>Sahm +{model.sahm_gap}</span>}
-              {model.hy_oas != null && <span>HY {model.hy_oas}pp</span>}
+              {model.probit_10y3m != null && <span>10Y−3M probit {Math.round(model.probit_10y3m * 100)}%{asof.term_10y3m && <span className="text-white/25"> ({asof.term_10y3m})</span>}</span>}
+              {model.sahm_gap != null && <span>Sahm {model.sahm_gap >= 0 ? "+" : ""}{model.sahm_gap}{asof.sahm_gap && <span className="text-white/25"> ({asof.sahm_gap})</span>}</span>}
+              {model.hy_oas != null && <span>HY {model.hy_oas}pp{asof.hy_oas && <span className="text-white/25"> ({asof.hy_oas})</span>}</span>}
             </div>
           )}
           <p className="text-white/30 text-[10px] mt-1.5 leading-snug">
@@ -86,6 +94,7 @@ function RecessionModels({ regime }) {
           <div className="flex items-baseline justify-between gap-3 flex-wrap">
             <span className="text-[11px] font-semibold text-white/70">One-Year-Ahead Regime Outlook</span>
             <span className="text-[10px] text-white/40">
+              {ind.wells_stale && <span className="text-amber-300/80 font-semibold">stale · </span>}
               Wells Fargo–style · base case:{" "}
               <span style={{ color: top.color }} className="font-semibold">{top.label}</span>
             </span>
@@ -117,10 +126,10 @@ function RecessionModels({ regime }) {
           </div>
           {inputs && (
             <div className="mt-3 pt-2 border-t border-white/5 text-[10px] text-white/40 font-mono flex flex-wrap gap-x-3 gap-y-0.5">
-              <span>10Y−3M {inputs.term_10y3m >= 0 ? "+" : ""}{inputs.term_10y3m}pp</span>
-              <span>CPI {inputs.cpi_yoy}% YoY</span>
-              <span>IP {inputs.indpro_yoy >= 0 ? "+" : ""}{inputs.indpro_yoy}% YoY</span>
-              {inputs.sahm_gap != null && <span>Sahm +{inputs.sahm_gap}</span>}
+              <span>10Y−3M {inputs.term_10y3m >= 0 ? "+" : ""}{inputs.term_10y3m}pp{asof.term_10y3m && <span className="text-white/25"> ({asof.term_10y3m})</span>}</span>
+              <span>CPI {inputs.cpi_yoy}% YoY{asof.cpi_yoy && <span className="text-white/25"> ({asof.cpi_yoy})</span>}</span>
+              <span>IP {inputs.indpro_yoy >= 0 ? "+" : ""}{inputs.indpro_yoy}% YoY{asof.indpro_yoy && <span className="text-white/25"> ({asof.indpro_yoy})</span>}</span>
+              {inputs.sahm_gap != null && <span>Sahm {inputs.sahm_gap >= 0 ? "+" : ""}{inputs.sahm_gap}{asof.sahm_gap && <span className="text-white/25"> ({asof.sahm_gap})</span>}</span>}
             </div>
           )}
           <p className="text-white/30 text-[10px] mt-2 leading-snug">
@@ -147,6 +156,10 @@ function IndicatorRow({ r }) {
           <span className="text-[13px] font-medium text-white/85">{r.label}</span>
           <span className="rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide uppercase whitespace-nowrap"
             style={{ color: sig.color, background: sig.color + "1a" }}>{sig.label}</span>
+          {r.stale && (
+            <span className="rounded px-1.5 py-0.5 text-[9px] font-bold tracking-wide uppercase whitespace-nowrap text-amber-300 bg-amber-300/10"
+              title="Today's source fetch failed; showing the last good reading">stale</span>
+          )}
         </div>
         <div className="font-mono tabular text-[12px] whitespace-nowrap">
           <span className="text-white/90 font-semibold">{r.display ?? "—"}</span>
@@ -154,7 +167,10 @@ function IndicatorRow({ r }) {
         </div>
       </div>
       <div className="flex items-center justify-between gap-3 mt-0.5">
-        <span className="text-white/35 text-[11px] font-mono">{r.norm}</span>
+        <span className="text-white/35 text-[11px] font-mono">
+          {r.norm}
+          {r.as_of && <span className="text-white/25"> · as of {r.as_of}</span>}
+        </span>
         {Array.isArray(r.history) && r.history.length > 1 && (
           <Sparkline data={r.history} color={sig.color} w={84} h={20} />
         )}
@@ -180,7 +196,9 @@ export default function MacroDashboard({ regime, onClose }) {
 
   const composite = regime?.composite_score != null ? Number(regime.composite_score) : null;
   const recession = regime?.recession_probability != null ? Number(regime.recession_probability) : null;
-  const updated = rows?.[0]?.updated_at ? new Date(rows[0].updated_at).toLocaleDateString() : null;
+  const updated = rows?.length
+    ? new Date(Math.max(...rows.map((r) => new Date(r.updated_at).getTime()))).toLocaleDateString()
+    : null;
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center p-3 sm:p-6 overflow-y-auto" onMouseDown={onClose}>
@@ -224,8 +242,9 @@ export default function MacroDashboard({ regime, onClose }) {
         )}
 
         <p className="text-white/30 text-[10px] mt-4 leading-snug">
-          Updated {updated || "—"} · daily · sources: FRED (St. Louis Fed), multpl.com, and self-computed aggregates from
-          our S&P 500 universe. Proprietary series (ISM, Conference Board LEI/Confidence, AAII, CNN Fear/Greed, Fed dot plot)
+          Updated {updated || "—"} · daily · sources: FRED (St. Louis Fed), Robert Shiller's monthly dataset
+          (shillerdata.com), and self-computed aggregates from the S&P 500 members of our universe. Each tile shows the
+          date of its latest observation; a source that fails keeps its last good reading, marked stale. Proprietary series (ISM, Conference Board LEI/Confidence, AAII, CNN Fear/Greed, Fed dot plot)
           are replaced with documented substitutes, labeled in each note. Recession probability follows the Estrella–Mishkin
           yield-curve probit, floored by the Sahm rule and adjusted for high-yield credit stress. Macro describes the
           environment — it does not predict turns. Research, not investment advice.

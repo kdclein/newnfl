@@ -176,8 +176,15 @@ Deno.serve(async (req) => {
       if (q.error) errors.push(`quality: ${q.error.message}`);
     }
     if (isFiniteNum(value.composite_score as number)) {
-      const v = await supabase.from("value_scores").upsert({ ticker, ...value, computed_at: now }, { onConflict: "ticker" });
+      const v = await supabase.from("value_scores").upsert({ ticker, ...value, computed_at: now, price_at: now }, { onConflict: "ticker" });
       if (v.error) errors.push(`value: ${v.error.message}`);
+    } else if (isFiniteNum(value.price as number)) {
+      // Not scoreable (e.g. pre-revenue): keep the last score untouched but
+      // refresh the price, so the daily price snapshot (market breadth) never
+      // re-records a frozen quote. price_at marks the quote's freshness.
+      const v = await supabase.from("value_scores")
+        .upsert({ ticker, price: value.price, price_at: now }, { onConflict: "ticker" });
+      if (v.error) errors.push(`value price: ${v.error.message}`);
     }
     await supabase.from("watchlist").update({ last_refreshed: now }).eq("ticker", ticker);
     // Relative-value metrics are recomputed by the every-minute cross-sectional
